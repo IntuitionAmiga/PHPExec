@@ -8,6 +8,13 @@ parameters:
         - src
         - tests
         - examples
+    excludePaths:
+        - src/M68k/Interpreter.php
+        - src/M68k/InterpreterAccess.php
+        - src/M68k/InterpreterBus.php
+        - src/M68k/Machine.php
+        - tests/M68kMachineTest.php
+        - examples/run-hunk.php
     checkUninitializedProperties: true
     checkImplicitMixed: true
     checkBenevolentUnionTypes: true

@@ -216,6 +216,62 @@ final class SignalsTest extends TestCase
         self::assertSame(['handler ' . (1 << 21), 'woke with ' . (1 << 20)], $this->log);
     }
 
+    public function testWaitTakesOnlyBitsInTheMaskEditedWhileTheTaskWasAsleep(): void
+    {
+        $waiter = $this->exec->addTask(new Task('waiter'), function (): void {
+            $this->log[] = 'woke with ' . $this->exec->wait(1);
+        });
+        $this->exec->run();
+        self::assertSame(TaskState::Waiting, $waiter->state);
+
+        $waiter->setWaitMask(2);
+        $this->exec->signal($waiter, 3);
+        $this->exec->run();
+
+        self::assertSame(['woke with 2'], $this->log);
+        self::assertSame(1, $waiter->sigRecvd);
+        self::assertSame(2, $waiter->sigWait);
+    }
+
+    #[TestWith([false], 'nested signal wait')]
+    #[TestWith([true], 'nested device event wait')]
+    public function testWaitRestoresTheEnclosingMaskAfterAnExceptionHandlerWaits(bool $deviceEvent): void
+    {
+        $event = new \stdClass();
+        $waiter = $this->exec->addTask(new Task('waiter'), function () use ($deviceEvent, $event): void {
+            $task = $this->exec->running();
+            $task->exceptCode = function (int $signals) use ($deviceEvent, $event): int {
+                if ($deviceEvent) {
+                    $this->exec->waitForEvent($event);
+                } else {
+                    self::assertSame(4, $this->exec->wait(4));
+                }
+                $this->log[] = 'handler woke';
+
+                return $signals;
+            };
+            $this->exec->setExcept(2, 2);
+            $this->log[] = 'outer wait woke with ' . $this->exec->wait(1);
+        });
+        $this->exec->run();
+        $this->exec->signal($waiter, 2);
+        $this->exec->run();
+        self::assertSame($deviceEvent ? 0 : 4, $waiter->sigWait);
+
+        if ($deviceEvent) {
+            $this->exec->wakeForEvent($event);
+        } else {
+            $this->exec->signal($waiter, 4);
+        }
+        $this->exec->run();
+        self::assertSame(['handler woke'], $this->log);
+        self::assertSame(1, $waiter->sigWait);
+
+        $this->exec->signal($waiter, 1);
+        $this->exec->run();
+        self::assertSame(['handler woke', 'outer wait woke with 1'], $this->log);
+    }
+
     public function testSetSignalOfAnExceptionBitRunsTheHandlerAtOnce(): void
     {
         self::inTask($this->exec, function (): void {

@@ -9,22 +9,17 @@ declare(strict_types=1);
 namespace PHPExec;
 
 /**
- * Exec's RawDoFmt(): C-like formatting with exec's rules. The result is returned as a
- * string instead of being fed to a PutChProc one character at a time.
- *
- * Specs are %[-][0][width][.limit][l]type. Types d/D, u/U, x/X and c read a 16-bit word unless 'l'
- * makes it 32-bit; s and b take a string (null prints nothing). A limit truncates the converted text
- * of any type, numbers included; a limit of 0, or a bare '.', is no limit. Hex is upper case. Zero
- * padding goes between the sign and the digits of d/D, and with '-' the zeros go on the right. Any
- * other type character prints itself and uses no data, which is how %% works; a spec cut off by the
- * end of the format prints nothing. A width above 65535 counts as 65535.
+ * exec.library RawDoFmt() returns the formatted bytes as a PHP string.
+ * Specs use %[-][0][width][.limit][l]type. Width and limit wrap to 16 bits.
+ * Types d/D, u/U, x/X and c read a word unless 'l' selects a longword.
+ * Types s and b accept PHP strings. Null skips the field. Type b uses up to
+ * 255 bytes of BCPL text and drops a final NUL within that span.
  */
 final class RawDoFmt
 {
     private const string SPEC = '/%(-?)(0?)(\d*)(?:\.(\d*))?(l?)(.?)/s';
 
-    /** Exec keeps a field width in 16 bits. */
-    private const int MAX_WIDTH = 0xFFFF;
+    private const int WORD_MASK = 0xFFFF;
 
     /**
      * @param list<int|string|null> $data
@@ -35,25 +30,73 @@ final class RawDoFmt
             self::SPEC,
             static function (array $spec) use (&$data): string {
                 [, $left, $zero, $width, $limit, $long, $type] = $spec;
-                if ($type === '') {
+                if ($type === '' || !str_contains('dDuUxXcsb', $type)) {
+                    return $type;
+                }
+                $field = self::field($type, $long !== '', $data);
+                if ($field === null) {
                     return '';
                 }
-                $text = match ($type) {
-                    'd', 'D' => (string) self::signed(self::number($data), $long !== ''),
-                    'u', 'U' => (string) self::unsigned(self::number($data), $long !== ''),
-                    'x', 'X' => strtoupper(dechex(self::unsigned(self::number($data), $long !== ''))),
-                    'c' => chr(self::number($data) & 0xFF),
-                    's', 'b' => self::string($data),
-                    default => $type,
-                };
-                if ((int) $limit > 0) {
-                    $text = substr($text, 0, (int) $limit);
+                [$text, $length] = $field;
+                $limit = self::fieldWord($limit);
+                if ($limit !== 0) {
+                    $length = min($length, $limit);
                 }
 
-                return self::pad($text, min((int) $width, self::MAX_WIDTH), $left !== '', $zero !== '', in_array($type, ['d', 'D'], true));
+                return self::pad($text, $length, self::fieldWord($width), $left !== '', $zero !== '');
             },
-            $format,
+            substr($format, 0, strcspn($format, "\0")),
         ) ?? throw new \RuntimeException('RawDoFmt: malformed format string');
+    }
+
+    /** @internal Convert a numeric argument at the caller's selected operand width. */
+    public static function integerText(string $type, int $value, bool $long): string
+    {
+        return match ($type) {
+            'd', 'D' => (string) self::signed($value, $long),
+            'u', 'U' => (string) self::unsigned($long ? $value : self::signed($value, false), true),
+            'x', 'X' => strtoupper(dechex(self::unsigned($value, $long))),
+            'c' => chr($value & 0xFF),
+            default => throw new \InvalidArgumentException('RawDoFmt: unknown numeric format'),
+        };
+    }
+
+    private static function fieldWord(string $digits): int
+    {
+        $word = 0;
+        $length = strlen($digits);
+        for ($i = 0; $i < $length; ++$i) {
+            $word = ($word * 10 + ord($digits[$i]) - 48) & self::WORD_MASK;
+        }
+
+        return $word;
+    }
+
+    /**
+     * @param list<int|string|null> $data
+     * @return array{string, int}|null Source bytes and the field length before applying the limit.
+     */
+    private static function field(string $type, bool $long, array &$data): ?array
+    {
+        if ($type !== 's' && $type !== 'b') {
+            $text = self::integerText($type, self::number($data), $long);
+
+            return [$text, $text === "\0" ? 0 : strlen($text)];
+        }
+        $text = self::string($data);
+        if ($text === null) {
+            return null;
+        }
+        if ($type === 's') {
+            return [$text, strcspn($text, "\0", 0, self::WORD_MASK + 1) & self::WORD_MASK];
+        }
+        if ($text === '') {
+            return null;
+        }
+        $text = substr($text, 0, 0xFF);
+        $length = strlen($text) - (int) str_ends_with($text, "\0");
+
+        return [$text, $length];
     }
 
     /** @param list<int|string|null> $data */
@@ -68,14 +111,14 @@ final class RawDoFmt
     }
 
     /** @param list<int|string|null> $data */
-    private static function string(array &$data): string
+    private static function string(array &$data): ?string
     {
         $value = self::take($data);
         if (is_int($value)) {
             throw new \InvalidArgumentException('RawDoFmt: a string format needs a string or null');
         }
 
-        return $value ?? '';
+        return $value;
     }
 
     /** @param list<int|string|null> $data */
@@ -101,17 +144,19 @@ final class RawDoFmt
         return $value >= 1 << ($bits - 1) ? $value - (1 << $bits) : $value;
     }
 
-    private static function pad(string $text, int $width, bool $left, bool $zero, bool $signed): string
+    private static function pad(string $text, int $length, int $width, bool $left, bool $zero): string
     {
-        $count = max(0, $width - strlen($text));
-        $padding = str_repeat($zero ? '0' : ' ', $count);
+        $count = ($width - $length) & self::WORD_MASK;
+        $padding = str_repeat($zero ? '0' : ' ', $count < 0x8000 ? $count : 0);
         if ($left) {
-            return $text . $padding;
+            $sign = $zero && ($text[$length] ?? '') === '-' ? '-' : '';
+
+            return substr($text, 0, $length) . $sign . $padding;
         }
-        if ($zero && $signed && str_starts_with($text, '-')) {
-            return '-' . $padding . substr($text, 1);
+        if ($zero && str_starts_with($text, '-')) {
+            return '-' . $padding . substr($text, 1, ($length - 1) & self::WORD_MASK);
         }
 
-        return $padding . $text;
+        return $padding . substr($text, 0, $length);
     }
 }

@@ -9,7 +9,8 @@ the way exec defines them, but as ordinary PHP objects instead of structures at 
 PHP fibers under a preemptive, priority-based scheduler with time slicing. Even a task stuck in a tight loop
 has to share the CPU, as long as its code is loaded through the preemptive loader (see Preemption).
 
-It is a hobby project: a faithful model of exec's behaviour, not an emulator and not a way to run Amiga software.
+PHP programs use Exec directly. The optional [68k runner](#running-68000-executables) lets a 68000
+program run as another task under the same scheduler.
 
 ## Requirements
 
@@ -123,12 +124,50 @@ Code that isn't loaded this way (PHP's own functions, vendor packages, closures 
 an arrow function and a loop made with `goto` can't be interrupted part way through; the task is preempted at
 its next preemption point after that code.
 
+## Running 68000 executables
+
+The runner uses a local [68PHPhousand](https://github.com/IntuitionAmiga/68PHPhousand/)
+checkout. It accepts a flat Amiga Hunk executable with a 68000 entry point, `CODE`, `DATA`,
+`BSS`, and long or short 32-bit relocations. The 68PHPhousand CPU supports 32-bit addressing,
+unaligned memory access and VBR relocation. The program starts in user mode with a guest stack
+and Exec at address `$4`. Its final `RTS` returns the status in `D0`.
+
+```sh
+php examples/run-hunk.php path/to/program ../68PHPhousand
+```
+
+In a PHP application, construct `PHPExec\M68k\Machine` with the application's `Exec` and a
+68PHPhousand checkout with JIT support. PHPExec enables the JIT by default.
+Pass the executable bytes and a task name to `startHunk()`, then
+dispatch with `Exec::run()`. Read the guest status with `exitCode($task)`. Guest and PHP tasks
+can publish ports in the same name list and send, forward or reply to messages. A PHP receiver
+gets a `GuestMessage` for a message sent by a guest. It can replace `$message->payload` with
+bytes of the same length and return it through `replyMsg()`.
+
+The current ABI also covers guest lists, fast memory allocation, task and signal calls, semaphores,
+library and device vectors, device I/O, resource registration, resident initialisation, and supervisor
+and stack operations. Guest tasks in one machine share writable RAM. Guest drivers can use the
+modelled interrupt registers, and PHP devices can assert interrupts through `requestInterrupt()`.
+Guest `ColdReboot()` reinitialises the guest machine in the shared PHP scheduler. Recoverable
+alerts use guest Intuition when it is loaded.
+
+Pass `romImages: [0xF80000 => $romBytes]` to `Machine` when testing resident modules in a
+read-only image. The boot task discovers resident tags and runs the applicable initialisers
+using PHP Exec.
+The runner starts Exec tasks directly. DOS processes, the CLI and Workbench need further support.
+See the [porting ledger](docs/PORTING.md#68000-binary-abi).
+
+Run `vendor/bin/phpunit --group m68k` to exercise the guest round trip and scheduling.
+Run `vendor/bin/phpstan analyse -c phpstan-m68k.neon` to check the adapter. Both commands look
+for the interpreter at `../68PHPhousand`. Set `PHPEXEC_68K_ROOT` to choose another checkout.
+The native checks use `vendor/bin/phpunit --exclude-group m68k` and `vendor/bin/phpstan analyse`.
+
 ## Differences from exec
 
-- There is no memory allocator. PHP manages memory, object references play the part of pointers, and tasks
+- For the native API, PHP manages memory, object references play the part of pointers, and tasks
   share objects through exec's public lists of ports, semaphores, libraries, devices and resources.
-- Nothing is interrupted asynchronously, so `Disable()`/`Enable()` and the hardware and CPU calls are not
-  ported. `forbid()` is what holds off preemption.
+- Native PHP tasks use `forbid()` to hold off preemption. Guest tasks can also use
+  `Disable()` and `Enable()` to control interrupts.
 - Mistakes that would corrupt memory on an Amiga throw an exception instead: sending or replying a message
   that is still on a port, releasing someone else's lock, `permit()` without `forbid()`, and so on.
 - When a task is removed before it ends, its `finally` blocks run at once, as that task. They can't wait:
@@ -140,9 +179,9 @@ its next preemption point after that code.
 
 Exec is the first layer.
 
-The long-term aim is the rest of AmigaOS 3.1 on top of it, written the same way: each library reimplemented from its documented behaviour as idiomatic PHP, for programs written in PHP.
-
-Running Amiga binaries is not a goal; that needs a 68k emulator. (Though my good friend Karl wrote https://github.com/0xABADCAFE/68PHPhousand so you never know!)
+The long-term aim is to run AmigaOS 3.1 components on PHPExec and replace them with PHP implementations
+one at a time. Guest binaries and PHP components share the same Exec scheduler and can communicate
+through its APIs.
 
 1. `utility.library`: tag lists, hooks and date functions.
 2. `timer.device`, on the existing device support and `Clock`.
@@ -162,6 +201,23 @@ vendor/bin/php-cs-fixer fix         # formatting (PER-CS)
 ```
 
 The code is written test-first. The tests in `tests/` double as worked examples, one behaviour per test.
+
+## Benchmarking native PHPExec
+
+`benchmarks/ports.php` runs two PHP tasks exchanging one reusable message through
+Exec ports. It reports round trips per second and nanoseconds per round trip
+after a warmup. The arguments select the measured and warmup round trips.
+
+```sh
+php -d opcache.enable_cli=1 -d opcache.jit=off benchmarks/ports.php 1000000 20000
+php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M benchmarks/ports.php 1000000 20000
+```
+
+Check `jit_active` in the output. On Linux, prefix either command with
+`perf stat -e instructions:u --` to count retired user-space instructions.
+Divide that count by perf's elapsed seconds and by one million for process-wide
+native MIPS. That counter includes PHP startup, compilation and warmup. Use
+round trips per second to compare the equivalent workload on another CPU.
 
 ## Licence
 

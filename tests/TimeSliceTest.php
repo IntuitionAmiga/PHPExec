@@ -62,6 +62,25 @@ final class TimeSliceTest extends TestCase
         self::assertSame(['A', 'A', 'B', 'B'], $this->log);
     }
 
+    /** @param list<string> $order */
+    #[TestWith([5 * self::MS, false, ['caller', 'peer']], 'host quantum expired')]
+    #[TestWith([0, true, ['peer', 'caller']], 'guest quantum expired')]
+    public function testGuestScheduleUsesTheGuestQuantum(int $elapsed, bool $guestExpired, array $order): void
+    {
+        $this->exec->addTask(new Task('caller'), function () use ($elapsed, $guestExpired): void {
+            $this->clock->advance($elapsed);
+            $this->exec->scheduleGuestTask($guestExpired, guestNestingHolds: 0, exceptionPending: false);
+            $this->log[] = 'caller';
+        });
+        $this->exec->addTask(new Task('peer'), function (): void {
+            $this->log[] = 'peer';
+        });
+
+        $this->exec->run();
+
+        self::assertSame($order, $this->log);
+    }
+
     public function testAnExpiredQuantumNeverHandsTheCpuToALowerPriority(): void
     {
         $this->spinner('high', 1, 5);
@@ -249,6 +268,39 @@ final class TimeSliceTest extends TestCase
 
         self::assertSame(['Cannot switch fibers in current execution context', 'Running'], $this->log);
         self::assertNull($this->exec->findTask('A'));
+    }
+
+    public function testRefusedFiberSwitchRollsBackTheGuestHookWithItsSchedulerHoldsRestored(): void
+    {
+        $task = new Task('A');
+        $this->exec->addTask($task, function () use ($task): void {
+            $this->exec->forbid();
+            $task->bindGuestSwitch(function (bool $launch): ?\Closure {
+                if ($launch) {
+                    return null;
+                }
+                $this->exec->forbid();
+
+                return function (): void {
+                    self::assertSame('Running', $this->exec->running()->state->name);
+                    $this->exec->permit();
+                    $this->log[] = 'switch rolled back';
+                };
+            });
+            try {
+                Ticks::once(function (): void {
+                    $this->exec->wait(1 << 20);
+                });
+                self::fail('accepted a task switch from a tick function');
+            } catch (\FiberError) {
+                $this->log[] = 'wait refused';
+            }
+            $this->exec->permit();
+        });
+
+        $this->exec->run();
+
+        self::assertSame(['switch rolled back', 'wait refused'], $this->log);
     }
 
     public function testARemTaskPHPCannotSwitchForThrowsAndLeavesTheTaskRunning(): void

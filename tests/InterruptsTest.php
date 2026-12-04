@@ -19,6 +19,7 @@ use PHPUnit\Framework\TestCase;
 
 #[CoversClass(Interrupts::class)]
 #[CoversClass(Interrupt::class)]
+#[CoversClass(Exec::class)]
 final class InterruptsTest extends TestCase
 {
     use ShutsDownExec;
@@ -31,6 +32,118 @@ final class InterruptsTest extends TestCase
     protected function setUp(): void
     {
         $this->exec = new Exec();
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheOutermostEnableDeliversInterruptsAndRespectsForbid(bool $forbid): void
+    {
+        $peer = $this->exec->addTask(new Task('peer', 10), function (): void {
+            $this->exec->wait(1);
+            $this->log[] = 'peer';
+        });
+        $this->exec->run();
+        $this->exec->addTask(new Task('critical section'), function () use ($peer, $forbid): void {
+            $this->exec->disable();
+            $this->exec->disable();
+            $this->exec->interrupts->cause($this->logging('low', -32));
+            $this->exec->interrupts->cause($this->logging('high', 32));
+            $this->exec->signal($peer, 1);
+            $this->log[] = 'masked';
+            $this->exec->enable();
+            $this->log[] = 'inner enable';
+            if ($forbid) {
+                $this->exec->forbid();
+            }
+            $this->exec->enable();
+            $this->log[] = 'outer enable';
+            if ($forbid) {
+                $this->exec->permit();
+            }
+        });
+        $this->exec->run();
+
+        $expected = ['masked', 'inner enable', 'high', 'low'];
+        self::assertSame([...$expected, ...($forbid ? ['outer enable', 'peer'] : ['peer', 'outer enable'])], $this->log);
+    }
+
+    public function testWaitTemporarilyBreaksTheInterruptMaskAndRestoresItsNesting(): void
+    {
+        $this->exec->addTask(new Task('disabled waiter'), function (): void {
+            $task = $this->exec->running();
+            $wake = new Interrupt('wake', 0, function () use ($task): void {
+                $this->log[] = 'interrupt wakes waiter';
+                $this->exec->signal($task, 1);
+            });
+            $this->exec->disable();
+            $this->exec->disable();
+            $this->exec->interrupts->cause($wake);
+            $this->log[] = 'before wait';
+            $this->exec->wait(1);
+            $this->log[] = 'after wait';
+            $this->exec->interrupts->cause($this->logging('second interrupt', 0));
+            $this->exec->enable();
+            $this->log[] = 'after inner enable';
+            $this->exec->enable();
+            $this->log[] = 'after outer enable';
+        });
+        $this->exec->run();
+
+        self::assertSame([
+            'before wait', 'interrupt wakes waiter', 'after wait', 'after inner enable',
+            'second interrupt', 'after outer enable',
+        ], $this->log);
+    }
+
+    public function testEnableDuringTaskCleanupRespectsTheRemoversInterruptMask(): void
+    {
+        $removed = $this->exec->addTask(new Task('removed'), function (): void {
+            $this->exec->disable();
+            try {
+                $this->exec->wait(1);
+            } finally {
+                $this->exec->enable();
+                $this->log[] = 'cleanup';
+            }
+        });
+        $this->exec->run();
+        $this->exec->addTask(new Task('remover'), function () use ($removed): void {
+            $this->exec->disable();
+            $this->exec->interrupts->cause($this->logging('pending interrupt', 0));
+            $this->exec->remTask($removed);
+            $this->log[] = 'removed';
+            $this->exec->enable();
+            $this->log[] = 'enabled';
+        });
+        $this->exec->run();
+
+        self::assertSame(['cleanup', 'removed', 'pending interrupt', 'enabled'], $this->log);
+    }
+
+    public function testEnableDuringTaskCleanupRespectsTheRemoversGuestInterruptMask(): void
+    {
+        $removed = $this->exec->addTask(new Task('removed'), function (): void {
+            try {
+                $this->exec->wait(1);
+            } finally {
+                $this->exec->disable();
+                $this->exec->enable();
+                $this->log[] = 'cleanup';
+            }
+        });
+        $this->exec->run();
+        $this->exec->addTask(new Task('remover'), function () use ($removed): void {
+            $this->exec->running()->setGuestSoftwareInterruptMask(true);
+            $this->exec->interrupts->cause($this->logging('pending interrupt', 0));
+            $this->exec->remTask($removed);
+            $this->log[] = 'removed';
+            $this->exec->running()->setGuestSoftwareInterruptMask(false);
+            $this->exec->disable();
+            $this->exec->enable();
+        });
+        $this->exec->run();
+
+        self::assertSame(['cleanup', 'removed', 'pending interrupt'], $this->log);
     }
 
     public function testCauseRunsTheInterruptAtOnce(): void

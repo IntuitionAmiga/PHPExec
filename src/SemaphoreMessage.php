@@ -12,7 +12,7 @@ namespace PHPExec;
  * Exec's struct SemaphoreMessage: a Procure() bid. When it is replied, $semaphore says whether the
  * bid was granted (the semaphore) or withdrawn (null). $shared replaces V39's SM_SHARED name marker.
  */
-final class SemaphoreMessage extends Message
+class SemaphoreMessage extends Message
 {
     public private(set) ?SignalSemaphore $semaphore = null;
 
@@ -28,6 +28,12 @@ final class SemaphoreMessage extends Message
         parent::__construct($name, $priority, $replyPort);
     }
 
+    /** @internal Try to obtain the semaphore without enqueuing the bid. */
+    public function tryObtain(SignalSemaphore $semaphore, Task $task): bool
+    {
+        return $semaphore->tryObtain($task, $this->shared);
+    }
+
     /** @internal The bid is now queued on $semaphore. */
     public function queueOn(SignalSemaphore $semaphore): void
     {
@@ -37,7 +43,22 @@ final class SemaphoreMessage extends Message
     /** @internal Record the outcome of the bid: granted ($semaphore) or withdrawn (null). It is no longer queued. */
     public function grantTo(?SignalSemaphore $semaphore): void
     {
+        $this->discardSemaphoreState();
         $this->semaphore = $semaphore;
+        $semaphore?->rememberGrant($this);
+    }
+
+    /** @internal Record the handoff before guest code publishes the outcome. */
+    public function grantFromGuestHandoff(SignalSemaphore $semaphore): void
+    {
+        $this->grantTo($semaphore);
+    }
+
+    /** @internal Drop a bid's association without reporting an outcome or replying. */
+    final public function discardSemaphoreState(): void
+    {
+        $this->semaphore?->forgetGrant($this);
+        $this->semaphore = null;
         $this->pendingOn = null;
     }
 }

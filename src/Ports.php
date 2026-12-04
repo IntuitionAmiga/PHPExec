@@ -28,6 +28,12 @@ final class Ports
         $this->public->enqueue($port);
     }
 
+    /** @internal Mirror the position already selected by the guest's Enqueue. */
+    public function insertPublicPort(MsgPort $port, ?MsgPort $predecessor): void
+    {
+        $this->public->insert($port, $predecessor);
+    }
+
     /** exec.library RemPort(). */
     public function remPort(MsgPort $port): void
     {
@@ -38,6 +44,21 @@ final class Ports
     public function findPort(string $name): ?MsgPort
     {
         return $this->public->findName($name);
+    }
+
+    /** @internal Whether guest storage must stay registered for a public port. */
+    public function isPublic(MsgPort $port): bool
+    {
+        return $this->public->contains($port);
+    }
+
+    /**
+     * @internal Ports in the shared public list's order.
+     * @return list<MsgPort>
+     */
+    public function publicPorts(): array
+    {
+        return $this->public->toArray();
     }
 
     /**
@@ -65,6 +86,14 @@ final class Ports
      */
     public function deleteMsgPort(MsgPort $port): void
     {
+        $this->assertCanDeleteMsgPort($port);
+        $this->exec->freeSignal($port->sigBit);
+        $port->sigTask = null; // a second delete must not free a bit that may belong to a new port
+    }
+
+    /** @internal Also used before dispatching a guest port's FreeSignal vector. */
+    public function assertCanDeleteMsgPort(MsgPort $port): void
+    {
         $task = $this->exec->running();
         if ($port->sigTask !== $task || ($port->createdInRun ?? $task->run) !== $task->run) {
             throw new \LogicException("Only the port's own task can delete it");
@@ -75,8 +104,6 @@ final class Ports
         if ($this->public->contains($port)) {
             throw new \LogicException('Port is still public; RemPort() it first');
         }
-        $this->exec->freeSignal($port->sigBit);
-        $port->sigTask = null; // a second delete must not free a bit that may belong to a new port
     }
 
     /**
@@ -125,29 +152,39 @@ final class Ports
             if ($first !== null) {
                 return $first;
             }
-            $this->exec->wait($port->sigMask);
+            [, $mask] = $port->notification();
+            $this->exec->wait($mask);
         }
     }
 
     /** @internal Throws if a message put on $port would have to signal a task of another Exec. */
     public function assertDeliverable(MsgPort $port): void
     {
-        if ($port->action === PortAction::Signal && $port->sigTask?->isForeignTo($this->exec) === true) {
+        [$target] = $port->notification();
+        if ($target instanceof Task && $target->isForeignTo($this->exec)) {
             throw new \LogicException('Task belongs to another Exec');
         }
     }
 
     private function deliver(MsgPort $port, Message $message, MessageState $state): void
     {
+        $this->queueMessage($port, $message, $state);
+        [$target, $mask] = $port->notification();
+        if ($target instanceof Task) {
+            $this->exec->signal($target, $mask);
+        } elseif ($target instanceof Interrupt) {
+            $this->exec->interrupts->cause($target);
+        } elseif ($target instanceof \Closure) {
+            $target();
+        }
+    }
+
+    /** @internal Publish the message before carrying out the port's notification. */
+    public function queueMessage(MsgPort $port, Message $message, MessageState $state): void
+    {
         $this->assertDeliverable($port);
         Exec::atomic(static function () use ($port, $message, $state): void {
-            $message->queue($port, $state);
-            $port->add($message);
+            $port->enqueue($message, $state);
         });
-        if ($port->action === PortAction::Signal && $port->sigTask !== null) {
-            $this->exec->signal($port->sigTask, $port->sigMask);
-        } elseif ($port->action === PortAction::SoftInt && $port->softInt !== null) {
-            $this->exec->interrupts->cause($port->softInt);
-        }
     }
 }

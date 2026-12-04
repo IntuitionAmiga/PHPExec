@@ -16,6 +16,7 @@ namespace PHPExec;
  *
  * When a task is removed before its code ends, PHP unwinds its fiber: its `finally` blocks run at
  * once, as that task (findTask() returns it, its Forbid() nesting is its own). They can't Wait().
+ * @phpstan-import-type SoftInterruptOrder from Interrupts
  */
 final class Exec
 {
@@ -36,11 +37,32 @@ final class Exec
     /** @var NodeList<Task> */
     private NodeList $ready;
 
+    /** @var \WeakMap<Task, \Closure(): (SoftInterruptOrder|null)> */
+    private readonly \WeakMap $interruptDispatchers;
+
+    /** @var \WeakMap<\WeakMap<Task, true>, true>|null */
+    private ?\WeakMap $readyTaskSnapshots = null;
+
     /** @var NodeList<Task> */
     private NodeList $waiting;
 
     /** @var \WeakMap<Task, \Fiber<null, null, void, null>> */
     private \WeakMap $fibers;
+
+    /** @var \WeakMap<Task, \Closure(): void> */
+    private \WeakMap $unstartedCleanup;
+
+    /** @var \WeakMap<Task, list<\Closure(): void>>|null */
+    private ?\WeakMap $taskExit = null;
+
+    /** @var \WeakMap<Task, object> */
+    private \WeakMap $eventWaits;
+
+    /** @var \WeakMap<Task, true>|null */
+    private ?\WeakMap $nativeSignalWaits = null;
+
+    /** @var \WeakMap<Task, \Throwable>|null */
+    private ?\WeakMap $suspendedTaskErrors = null;
 
     /**
      * The fibers of removed tasks while PHP unwinds them, so their cleanup still counts as their own code.
@@ -50,6 +72,15 @@ final class Exec
     private \WeakMap $unwinding;
 
     private ?Task $current = null;
+    private bool $idle = false;
+
+    /** @var \WeakMap<\Closure(?Task): void, true>|null */
+    private ?\WeakMap $idleObservers = null;
+
+    /** @var (\Closure(Task): bool)|null */
+    private ?\Closure $guestDispatch = null;
+    /** A task selected by the guest ready list for the next ordinary dispatch. */
+    private ?Task $guestDispatchChoice = null;
 
     /**
      * While removed tasks' cleanups run, the tasks that removed them, innermost last. Each is running,
@@ -61,6 +92,12 @@ final class Exec
 
     /** Forbid() nesting of the running task (TDNestCnt + 1). */
     private int $forbidCount = 0;
+
+    /** Disable() nesting of the running task (IDNestCnt + 1). */
+    private int $disableCount = 0;
+
+    /** A task's cleanup runs inside any interrupt mask held by its remover. */
+    private bool $maskedByRemover = false;
 
     /** A task's time slice when others of its priority are ready: four 50 Hz ticks, 80 ms. */
     public const int DEFAULT_QUANTUM = 80_000_000;
@@ -88,8 +125,11 @@ final class Exec
         }
         $this->clock = $clock ?? new HrtimeClock();
         $this->ready = new NodeList();
+        $this->interruptDispatchers = new \WeakMap();
         $this->waiting = new NodeList();
         $this->fibers = new \WeakMap();
+        $this->unstartedCleanup = new \WeakMap();
+        $this->eventWaits = new \WeakMap();
         $this->unwinding = new \WeakMap();
         $this->ports = new Ports($this);
         $this->interrupts = new Interrupts($this);
@@ -122,6 +162,8 @@ final class Exec
                 $failure ??= $e;
             }
         }
+        $this->guestDispatch = null;
+        $this->guestDispatchChoice = null;
         if ($failure !== null) {
             throw $failure;
         }
@@ -141,8 +183,13 @@ final class Exec
         try {
             $this->shutdown();
         } catch (\Throwable $e) {
-            trigger_error('Exec was dropped without shutdown(), and a cleanup threw: ' . $e->getMessage(), E_USER_WARNING);
+            self::reportAbandonedCleanup($e);
         }
+    }
+
+    private static function reportAbandonedCleanup(\Throwable $error): void
+    {
+        trigger_error('Exec was dropped without shutdown(), and a cleanup threw: ' . $error->getMessage(), E_USER_WARNING);
     }
 
     /**
@@ -162,14 +209,90 @@ final class Exec
             throw new \LogicException('run() cannot be called from a soft interrupt handler');
         }
         $outside = $this->forbidCount;
+        $outsideMask = $this->disableCount;
         $this->forbidCount = 0;
+        $this->disableCount = 0;
         try {
             $outer = self::$dispatching;
-            while (($task = self::atomic($this->next(...))) !== null) {
+            while (true) {
+                $dispatcher = $this->interrupts->pendingOrder() === null ? null : $this->readyInterruptDispatcher();
+                if ($dispatcher === null) {
+                    $this->interrupts->dispatchPending();
+                }
+                $task = self::atomic(fn(): ?Task => $this->next($dispatcher));
+                if ($task === null) {
+                    break;
+                }
+                $this->updateIdle($task);
                 $this->dispatch($task, $outer);
             }
+            $this->updateIdle(null);
         } finally {
             $this->forbidCount = $outside;
+            $this->disableCount = $outsideMask;
+        }
+    }
+
+    /**
+     * @internal Let a ready guest interrupt worker arbitrate PHP and 68k software interrupts
+     * after the interrupted task sleeps or exits.
+     * @param \Closure(): (SoftInterruptOrder|null) $pendingOrder
+     */
+    public function registerInterruptDispatcher(Task $task, \Closure $pendingOrder): void
+    {
+        $this->interruptDispatchers[$task] = $pendingOrder;
+    }
+
+    private function readyInterruptDispatcher(): ?Task
+    {
+        $dispatcher = null;
+        $first = null;
+        foreach ($this->interruptDispatchers as $task => $pendingOrder) {
+            if ($task->state !== TaskState::Ready) {
+                continue;
+            }
+            $order = $pendingOrder();
+            if ($order !== null && ($first === null || Interrupts::runsBefore($order, $first))) {
+                $dispatcher = $task;
+                $first = $order;
+            }
+        }
+
+        return $dispatcher;
+    }
+
+    /**
+     * @internal Observe entry to idle and the first task to be dispatched on wake. The caller retains the closure.
+     * @param \Closure(?Task): void $observer
+     */
+    public function observeIdle(\Closure $observer): void
+    {
+        $this->idleObservers ??= new \WeakMap();
+        $this->idleObservers[$observer] = true;
+    }
+
+    /**
+     * @internal Carry guest dispatcher state to the next task. The hook returns true once it is consumed.
+     * @param (\Closure(Task): bool)|null $hook
+     * @return (\Closure(Task): bool)|null
+     */
+    public function bindGuestDispatch(?\Closure $hook): ?\Closure
+    {
+        $previous = $this->guestDispatch;
+        $this->guestDispatch = $hook;
+
+        return $previous;
+    }
+
+    private function updateIdle(?Task $task): void
+    {
+        $idle = $task === null;
+        if ($this->idle === $idle) {
+            return;
+        }
+        $this->idle = $idle;
+        foreach ($this->idleObservers ?? [] as $observer => $_) {
+            $observer($task);
         }
     }
 
@@ -179,21 +302,72 @@ final class Exec
      * added again; one already in the system throws.
      *
      * @param \Closure(): void $code
+     * @param (\Closure(): void)|null $discardUnstarted releases resources acquired before the task first runs
      */
-    public function addTask(Task $task, \Closure $code): Task
+    public function addTask(Task $task, \Closure $code, ?\Closure $discardUnstarted = null): Task
     {
         if ($task->state !== TaskState::Invalid && $task->state !== TaskState::Removed) {
             throw new \LogicException('Task is already in the system');
         }
-        self::atomic(function () use ($task, $code): void {
-            $this->fibers[$task] = new \Fiber($code);
+        self::atomic(function () use ($task, $code, $discardUnstarted): void {
+            $this->fibers[$task] = new \Fiber(function () use ($task, $code): void {
+                $this->runTaskCode($task, $code);
+            });
+            if ($discardUnstarted !== null) {
+                $this->unstartedCleanup[$task] = $discardUnstarted;
+            }
             $task->reset($this);
             $task->enter(TaskState::Ready);
-            $this->ready->enqueue($task);
+            $this->enqueueReady($task);
         });
         $this->reschedule();
 
         return $task;
+    }
+
+    /**
+     * @internal Release adapter resources when the running task's code has unwound.
+     * @param \Closure(): void $cleanup
+     */
+    public function onTaskExit(\Closure $cleanup): void
+    {
+        $task = $this->running();
+        $this->assertOwnFiber($task);
+        $this->taskExit ??= new \WeakMap();
+        $this->taskExit[$task] = [...($this->taskExit[$task] ?? []), $cleanup];
+    }
+
+    /** @param \Closure(): void $code */
+    private function runTaskCode(Task $task, \Closure $code): void
+    {
+        try {
+            try {
+                $code();
+            } finally {
+                $cleanups = $this->taskExit[$task] ?? [];
+                unset($this->taskExit[$task]);
+                $failure = null;
+                foreach (array_reverse($cleanups) as $cleanup) {
+                    try {
+                        $cleanup();
+                    } catch (\Throwable $e) {
+                        $failure ??= $e;
+                    }
+                }
+                if ($failure !== null) {
+                    throw $failure;
+                }
+            }
+        } catch (\Throwable $error) {
+            // The collector can unwind a suspended Fiber before calling the Exec destructor.
+            if ($this->current === null && ($task->state === TaskState::Ready || $task->state === TaskState::Waiting)) {
+                self::reportAbandonedCleanup($error);
+
+                return;
+            }
+
+            throw $error;
+        }
     }
 
     /**
@@ -214,6 +388,77 @@ final class Exec
     }
 
     /**
+     * @internal Ready and waiting tasks in scheduler order, for the guest ExecBase lists.
+     * @return array{list<Task>, list<Task>}
+     */
+    public function guestTaskQueues(): array
+    {
+        return [$this->ready->toArray(), $this->waiting->toArray()];
+    }
+
+    /**
+     * @internal Tasks already queued before a guest-only insertion.
+     * Re-enqueuing a task removes it from the snapshot.
+     * @return \WeakMap<Task, true>
+     */
+    public function snapshotReadyTasks(): \WeakMap
+    {
+        $snapshot = new \WeakMap();
+        foreach ($this->ready->toArray() as $task) {
+            $snapshot[$task] = true;
+        }
+        $this->readyTaskSnapshots ??= new \WeakMap();
+        $this->readyTaskSnapshots[$snapshot] = true;
+
+        return $snapshot;
+    }
+
+    /**
+     * @internal Find the position of a task that was linked in the guest before more tasks could become ready.
+     * @param list<Task> $ready
+     * @param \WeakMap<Task, true>|null $earlier
+     */
+    public static function readyInsertionIndex(array $ready, Task $task, ?\WeakMap $earlier): int
+    {
+        foreach ($ready as $position => $candidate) {
+            if ($candidate->priority < $task->priority
+                || ($candidate->priority === $task->priority && !isset($earlier[$candidate]))
+            ) {
+                return $position;
+            }
+        }
+
+        return count($ready);
+    }
+
+    /** @param \WeakMap<Task, true>|null $earlier */
+    private function enqueueReady(Task $task, ?\WeakMap $earlier = null): void
+    {
+        if ($earlier === null) {
+            $this->ready->enqueue($task);
+        } else {
+            $ready = $this->ready->toArray();
+            $index = self::readyInsertionIndex($ready, $task, $earlier);
+            $this->ready->insert($task, $ready[$index - 1] ?? null);
+        }
+        foreach ($this->readyTaskSnapshots ?? [] as $snapshot => $_) {
+            unset($snapshot[$task]);
+        }
+    }
+
+    /** @internal The next task available to Dispatch(). */
+    public function guestReadyHead(): ?Task
+    {
+        return $this->ready->head();
+    }
+
+    /** @internal Whether Exec's ready queue starts with this task. */
+    public function isGuestReadyHead(Task $task): bool
+    {
+        return $this->guestReadyHead() === $task;
+    }
+
+    /**
      * exec.library RemTask(). Without a task, removes the caller, which never runs again. Removing
      * another task unwinds its fiber at once, as that task, and then may switch tasks. Throws if the
      * task is not in the system, or belongs to another Exec, and for the caller from a soft interrupt.
@@ -227,16 +472,27 @@ final class Exec
             return; // already being removed: this is its own cleanup asking again
         }
         if ($task === $this->current) {
-            if (Interrupts::handling()) {
-                throw new \LogicException('A soft interrupt handler cannot RemTask() itself');
-            }
-            $this->assertOwnFiber($task);
-            self::assertNotUpdating('RemTask() itself');
-            $task->enter(TaskState::Removed);
+            $this->beginCurrentTaskRemoval();
             $this->suspend();
 
             return;
         }
+        $this->removeOtherTask($task);
+    }
+
+    /**
+     * @internal Mark a guest task removed before its guest cleanup, then discard its Fiber.
+     * @param \Closure(): void $teardown
+     */
+    public function removeGuestTask(Task $task, \Closure $teardown): void
+    {
+        $this->assertOwns($task);
+        $this->removeOtherTask($task, $teardown);
+    }
+
+    /** @param (\Closure(): void)|null $teardown */
+    private function removeOtherTask(Task $task, ?\Closure $teardown = null): void
+    {
         self::atomic(function () use ($task): void {
             match ($task->state) {
                 TaskState::Ready => $this->ready->remove($task),
@@ -248,13 +504,48 @@ final class Exec
             $task->enter(TaskState::Removed);
         });
         try {
-            $held = $this->discard($task);
+            try {
+                $teardown?->__invoke();
+            } finally {
+                $held = $this->discard($task);
+            }
         } finally {
             $this->reschedule();
         }
         if ($held) {
             throw self::heldElsewhere($task);
         }
+    }
+
+    /** @internal Mark the outgoing task before its guest Dispatch vector runs. */
+    public function beginCurrentTaskRemoval(): void
+    {
+        $task = $this->running();
+        $this->assertSelfRemovalContext($task);
+        $task->enter(TaskState::Removed);
+    }
+
+    /** @internal Complete removal when the guest reaches the original Dispatch entry. */
+    public function dispatchRemovedTask(?Task $selected = null): void
+    {
+        $task = $this->running();
+        $this->assertSelfRemovalContext($task);
+        if ($task->state !== TaskState::Removed) {
+            throw new \LogicException('Dispatch requires a removed task');
+        }
+        if ($selected?->state === TaskState::Ready && $selected !== $this->ready->head()) {
+            $this->guestDispatchChoice = $selected;
+        }
+        $this->suspend();
+    }
+
+    private function assertSelfRemovalContext(Task $task): void
+    {
+        if (Interrupts::handling()) {
+            throw new \LogicException('A soft interrupt handler cannot RemTask() itself');
+        }
+        $this->assertOwnFiber($task);
+        self::assertNotUpdating('RemTask() itself');
     }
 
     /**
@@ -272,7 +563,7 @@ final class Exec
             $task->changePriority($priority);
             if ($task->state === TaskState::Ready) {
                 $this->ready->remove($task);
-                $this->ready->enqueue($task);
+                $this->enqueueReady($task);
             }
         });
         $this->reschedule();
@@ -288,6 +579,80 @@ final class Exec
      */
     public function wait(int $signals): int
     {
+        $task = $this->waitingTask();
+        $waits = $this->nativeSignalWaits ??= new \WeakMap();
+        $outerMask = isset($waits[$task]) ? $task->sigWait : null;
+        $waits[$task] = true;
+        $task->setWaitMask($signals);
+        try {
+            while (($task->sigRecvd & $task->sigWait) === 0) {
+                $this->suspendWaiting($task, $task->sigWait);
+            }
+
+            return $task->take($task->sigWait);
+        } finally {
+            if ($outerMask === null) {
+                unset($waits[$task]);
+            } else {
+                $task->setWaitMask($outerMask);
+            }
+        }
+    }
+
+    /** @internal Park the running guest once. The guest checks its live masks after waking. */
+    public function sleepForGuestSignal(): void
+    {
+        $task = $this->waitingTask();
+        $this->suspendWaiting($task, $task->sigWait);
+    }
+
+    /** @internal Park the running task for a device event without allocating a guest signal bit. */
+    public function waitForEvent(object $event): void
+    {
+        $task = $this->waitingTask();
+        $outerMask = isset($this->nativeSignalWaits[$task]) ? $task->sigWait : null;
+        $this->eventWaits[$task] = $event;
+        try {
+            $this->suspendWaiting($task, 0);
+        } finally {
+            unset($this->eventWaits[$task]);
+            if ($outerMask !== null) {
+                $task->setWaitMask($outerMask);
+            }
+        }
+    }
+
+    /** @internal Device input makes tasks waiting for the same event runnable. */
+    public function wakeForEvent(object $event): void
+    {
+        self::atomic(function () use ($event): void {
+            foreach ($this->eventWaits as $task => $waitingFor) {
+                if ($waitingFor === $event && $task->state === TaskState::Waiting) {
+                    $this->wakeWaiting($task);
+                }
+            }
+        });
+        $this->reschedule();
+    }
+
+    /** @internal Unwind a suspended call when the task is next dispatched. */
+    public function interruptSuspendedTask(Task $task, \Throwable $error): void
+    {
+        $this->assertOwns($task);
+        self::atomic(function () use ($task, $error): void {
+            if (($this->fibers[$task] ?? null)?->isSuspended() !== true) {
+                return;
+            }
+            $this->suspendedTaskErrors ??= new \WeakMap();
+            $this->suspendedTaskErrors[$task] ??= $error;
+            if ($task->state === TaskState::Waiting) {
+                $this->wakeWaiting($task);
+            }
+        });
+    }
+
+    private function waitingTask(): Task
+    {
         $task = $this->running();
         if ($task->state === TaskState::Removed) {
             throw new \LogicException('A task that is being removed cannot Wait()');
@@ -297,15 +662,25 @@ final class Exec
         }
         $this->assertOwnFiber($task);
         self::assertNotUpdating('Wait()');
-        while (($task->sigRecvd & $signals) === 0) {
-            self::atomic(function () use ($task, $signals): void {
-                $task->waitFor($signals);
-                $this->waiting->addTail($task);
-            });
-            $this->suspend();
-        }
 
-        return $task->take($signals);
+        return $task;
+    }
+
+    private function suspendWaiting(Task $task, int $signals): void
+    {
+        self::atomic(function () use ($task, $signals): void {
+            $task->setWaitMask($signals);
+            $task->enter(TaskState::Waiting);
+            $this->waiting->addTail($task);
+        });
+        $this->suspend();
+    }
+
+    private function wakeWaiting(Task $task): void
+    {
+        $this->waiting->remove($task);
+        $task->enter(TaskState::Ready);
+        $this->enqueueReady($task);
     }
 
     /**
@@ -319,19 +694,69 @@ final class Exec
      */
     public function signal(Task $task, int $signals): void
     {
-        $this->assertOwns($task);
-        self::atomic(function () use ($task, $signals): void {
-            // receive() is true only for a waiting task, so never for the running one.
-            if ($task->receive($signals)) {
-                $this->waiting->remove($task);
-                $task->enter(TaskState::Ready);
-                $this->ready->enqueue($task);
-            }
-        });
+        $this->postSignal($task, $signals);
         if ($task === $this->current) {
             $this->deliverException($task);
         }
         $this->reschedule();
+    }
+
+    /** @internal Post signals without dispatching. Returns true if the task moved to the ready queue. */
+    public function postSignal(Task $task, int $signals): bool
+    {
+        $this->assertOwns($task);
+
+        return self::atomic(function () use ($task, $signals): bool {
+            if (!$task->receive($signals)) {
+                return false;
+            }
+            $this->wakeWaiting($task);
+
+            return true;
+        });
+    }
+
+    /** @internal Wake a waiting task after the guest has posted a matching signal. */
+    public function wakeForGuestSignal(Task $task): bool
+    {
+        $this->assertOwns($task);
+
+        return self::atomic(function () use ($task): bool {
+            if ($task->state !== TaskState::Waiting) {
+                return false;
+            }
+            $this->wakeWaiting($task);
+
+            return true;
+        });
+    }
+
+    /** exec.library Disable(). Defer software interrupts and task preemption until Enable() or a wait. */
+    public function disable(): void
+    {
+        ++$this->disableCount;
+    }
+
+    /** exec.library Enable(). Restore interrupt delivery after the last matching call. */
+    public function enable(): void
+    {
+        if ($this->disableCount === 0) {
+            throw new \LogicException('Enable() without Disable()');
+        }
+        if (--$this->disableCount === 0) {
+            $this->forbidden($this->interrupts->dispatchPending(...));
+        }
+    }
+
+    /** @internal Whether software interrupt delivery is masked in this execution context. */
+    public function interruptsDisabled(): bool
+    {
+        return $this->nativeInterruptsDisabled() || $this->current?->guestSoftwareInterruptsMasked === true;
+    }
+
+    private function nativeInterruptsDisabled(): bool
+    {
+        return $this->disableCount > 0 || $this->maskedByRemover;
     }
 
     /**
@@ -369,6 +794,32 @@ final class Exec
     }
 
     /**
+     * @internal exec.library Schedule(). The guest dispatcher has already checked whether it may schedule.
+     * @param \WeakMap<Task, true>|null $earlierReadyTasks
+     */
+    public function scheduleGuestTask(
+        bool $quantumExpired,
+        int $guestNestingHolds,
+        bool $exceptionPending,
+        bool $switchVectorEntered = false,
+        ?\WeakMap $earlierReadyTasks = null,
+    ): void {
+        $this->reschedule(
+            rotateReadyQueue: $quantumExpired,
+            switchVectorEntered: $switchVectorEntered,
+            allowedForbidCount: $guestNestingHolds,
+            redispatch: $exceptionPending,
+            earlierReadyTasks: $earlierReadyTasks,
+        );
+    }
+
+    /** @internal exec.library Switch(). Requeue the guest without checking its remaining quantum. */
+    public function switchGuestTask(int $guestNestingHolds): void
+    {
+        $this->reschedule(rotateReadyQueue: true, switchVectorEntered: true, allowedForbidCount: $guestNestingHolds);
+    }
+
+    /**
      * @internal Run $update, one of Exec's own multi-step changes to its lists and the state that goes
      * with them, with no task switch inside it, whatever PHP code it happens to run (a property hook, a
      * destructor). A switch that code asks for is left to the next scheduling point. Exec's Disable(),
@@ -390,18 +841,23 @@ final class Exec
 
     /**
      * @internal Run $code between Forbid() and Permit(), even if it throws.
+     * A guest callback can balance Permit() and defer preemption to the instruction boundary.
      *
      * @template R
      * @param \Closure(): R $code
      * @return R
      */
-    public function forbidden(\Closure $code): mixed
+    public function forbidden(\Closure $code, bool $deferPreemption = false): mixed
     {
         $this->forbid();
         try {
             return $code();
         } finally {
-            $this->permit();
+            if ($deferPreemption) {
+                self::atomic($this->permit(...));
+            } else {
+                $this->permit();
+            }
         }
     }
 
@@ -484,18 +940,28 @@ final class Exec
      * Take the next ready task off the list and make it the running one, or return null when none is
      * ready. The clock is read first, so a clock that throws leaves the task ready.
      */
-    private function next(): ?Task
+    private function next(?Task $interruptDispatcher): ?Task
     {
-        $task = $this->ready->head();
+        $selected = $this->guestDispatchChoice;
+        if ($selected !== null && $selected->state !== TaskState::Ready) {
+            $this->guestDispatchChoice = $selected = null;
+        }
+        $task = $interruptDispatcher ?? $selected ?? $this->ready->head();
         if ($task !== null) {
             if (!isset($this->fibers[$task])) {
                 throw new \LogicException('Task has no code');
             }
             $this->sliceStart = $this->clock->nanoseconds();
+            if ($interruptDispatcher === null) {
+                $this->guestDispatchChoice = null;
+            }
             $this->ready->remove($task);
             $this->current = $task;
             $task->enter(TaskState::Running);
             self::$dispatching = $this;
+            if ($this->guestDispatch !== null && ($this->guestDispatch)($task)) {
+                $this->guestDispatch = null;
+            }
         }
 
         return $task;
@@ -529,6 +995,7 @@ final class Exec
                 $held = $ended && $this->discard($task);
             } finally {
                 $this->forbidCount = 0;
+                $this->disableCount = 0;
             }
         }
         if ($foreign) {
@@ -551,17 +1018,25 @@ final class Exec
         $task->enter(TaskState::Removed);
         $caller = $this->current;
         $callerNest = $this->forbidCount;
+        $callerMask = $this->disableCount;
+        $maskedByRemover = $this->maskedByRemover;
         $removers = $this->removers;
         if ($caller !== null) {
             $this->removers[] = $caller;
         }
         $fiber = isset($this->fibers[$task]) ? \WeakReference::create($this->fibers[$task]) : null;
+        $cleanup = $fiber?->get()?->isStarted() === false ? ($this->unstartedCleanup[$task] ?? null) : null;
         if ($fiber !== null) {
             $this->unwinding[$task] = $fiber;
         }
+        $removerMasked = $this->interruptsDisabled();
         $this->current = $task;
+        $this->maskedByRemover = $removerMasked;
+        $this->disableCount = 0;
         try {
-            unset($this->fibers[$task]);
+            unset($this->fibers[$task], $this->unstartedCleanup[$task]);
+            unset($this->suspendedTaskErrors[$task]);
+            $cleanup?->__invoke();
             if (self::stillSuspended($fiber)) {
                 gc_collect_cycles();
             }
@@ -570,6 +1045,8 @@ final class Exec
             $this->current = $caller;
             $this->removers = $removers;
             $this->forbidCount = $callerNest;
+            $this->disableCount = $callerMask;
+            $this->maskedByRemover = $maskedByRemover;
         }
         return self::stillSuspended($fiber);
     }
@@ -590,45 +1067,62 @@ final class Exec
     /**
      * Give the CPU to a ready task that outranks the running one, or to the next ready task of the same
      * priority once the running one's quantum is used up. A preempted task goes behind its equals.
+     * A supplied rotation decision takes precedence over the native time slice.
+     * @param \WeakMap<Task, true>|null $earlierReadyTasks
      */
-    private function reschedule(): void
-    {
+    private function reschedule(
+        ?bool $rotateReadyQueue = null,
+        bool $switchVectorEntered = false,
+        int $allowedForbidCount = 0,
+        bool $redispatch = false,
+        ?\WeakMap $earlierReadyTasks = null,
+    ): void {
         // atomic() by hand: this runs at every preemption point.
         if (self::$updating > 0) {
             return;
         }
         ++self::$updating;
         try {
-            $switch = $this->preempt();
+            $switch = $this->preempt($rotateReadyQueue, $allowedForbidCount, $redispatch, $earlierReadyTasks);
         } finally {
             --self::$updating;
         }
         $task = $this->current;
         if ($switch) {
-            $this->suspend(orStay: true);
+            $this->suspend(orStay: true, switchVectorEntered: $switchVectorEntered);
         } elseif ($task !== null && ($task->sigRecvd & $task->sigExcept) !== 0) {
             $this->deliverException($task);
         }
     }
 
-    /** Put the running task back on the ready list if it should give way; true if it was. */
-    private function preempt(): bool
+    /**
+     * Put the running task back on the ready list if it should give way.
+     * @param \WeakMap<Task, true>|null $earlierReadyTasks
+     */
+    private function preempt(?bool $rotateReadyQueue, int $allowedForbidCount, bool $redispatch, ?\WeakMap $earlierReadyTasks): bool
     {
         $current = $this->current;
-        $best = $this->ready->head();
-        if ($current?->state !== TaskState::Running || $this->forbidCount > 0 || $best === null) {
+        if ($current?->state !== TaskState::Running || $this->forbidCount > $allowedForbidCount || $this->nativeInterruptsDisabled()) {
             return false;
         }
-        $outranked = $best->priority > $current->priority;
-        $sliceOver = $best->priority === $current->priority
-            && $this->clock->nanoseconds() - $this->sliceStart >= $this->quantum;
-        // Only the task's own fiber can be suspended. If it is running another Exec right now, the switch
-        // waits for its next scheduling point back in its own code.
-        if ((!$outranked && !$sliceOver) || !$this->inOwnFiber($current)) {
+        if (!$redispatch) {
+            $best = $this->ready->head();
+            if ($best === null) {
+                return false;
+            }
+            $outranked = $best->priority > $current->priority;
+            $rotate = $rotateReadyQueue ?? ($best->priority === $current->priority
+                && $this->clock->nanoseconds() - $this->sliceStart >= $this->quantum);
+            if (!$outranked && !$rotate) {
+                return false;
+            }
+        }
+        // A task running another Exec can only switch once it gets back to its own code.
+        if (!$this->inOwnFiber($current)) {
             return false;
         }
         $current->enter(TaskState::Ready);
-        $this->ready->enqueue($current);
+        $this->enqueueReady($current, $earlierReadyTasks);
 
         return true;
     }
@@ -641,32 +1135,54 @@ final class Exec
     }
 
     /**
-     * Switch away from the running task. Its Forbid() nesting is kept on its own stack and restored
-     * when it next runs, or while it is unwound, so a Wait() breaks a Forbid() only while it is away.
+     * Switch away from the running task. Keep its Forbid() and Disable() nesting on its own stack.
+     * Restore both when the task runs again or unwinds, so a Wait() breaks them only while it is away.
      * PHP refuses to switch fibers in some places, a tick function for one. Then the task stays running,
      * taken back off the list it was put on, and the FiberError is thrown, or, with $orStay, dropped.
      */
-    private function suspend(bool $orStay = false): void
+    private function suspend(bool $orStay = false, bool $switchVectorEntered = false): void
     {
-        $task = $this->current;
+        $task = $this->running();
+        $cancelGuestSwitch = null;
+        if ($task->state !== TaskState::Removed) {
+            try {
+                $cancelGuestSwitch = $task->runGuestSwitch(launch: false, switchVectorEntered: $switchVectorEntered);
+            } catch (\Throwable $error) {
+                $this->keepRunning($task);
+
+                throw $error;
+            }
+        }
         $nest = $this->forbidCount;
+        $mask = $this->disableCount;
         $this->forbidCount = 0;
+        $this->disableCount = 0;
         try {
-            \Fiber::suspend();
+            try {
+                \Fiber::suspend();
+            } finally {
+                // Late unwinding may run while a different task owns the scheduler.
+                if ($this->current === $task) {
+                    $this->forbidCount = $nest;
+                    $this->disableCount = $mask;
+                }
+            }
         } catch (\FiberError $e) {
-            $this->keepRunning($this->running());
+            $this->keepRunning($task);
+            self::atomic(static fn() => $cancelGuestSwitch?->__invoke());
             if ($orStay) {
                 return;
             }
 
             throw $e;
-        } finally {
-            // Not if the task is unwound late, while some other task runs: that one's nesting stays.
-            if ($this->current === $task) {
-                $this->forbidCount = $nest;
-            }
         }
-        $this->running()->runException();
+        $interruption = $this->suspendedTaskErrors[$task] ?? null;
+        if ($interruption !== null) {
+            unset($this->suspendedTaskErrors[$task]);
+
+            throw $interruption;
+        }
+        $task->launchGuest();
     }
 
     /**
@@ -679,7 +1195,9 @@ final class Exec
     {
         if (
             $task !== null
+            && self::$updating === 0
             && $this->forbidCount === 0
+            && !$this->nativeInterruptsDisabled()
             && ($task->sigRecvd & $task->sigExcept) !== 0
             && $this->inOwnFiber($task)
         ) {

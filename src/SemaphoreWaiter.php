@@ -14,27 +14,66 @@ namespace PHPExec;
  */
 final class SemaphoreWaiter
 {
-    public private(set) bool $granted = false;
+    /** @var array{SignalSemaphore, int}|null The granted semaphore and its reset generation. */
+    public private(set) ?array $grantedLock = null;
+
+    public private(set) ?SignalSemaphore $queuedOn = null;
 
     /** The run of the task that queued it (Task::$run when it was made). */
     public readonly int $run;
 
+    public private(set) bool $shared;
+
+    /** @var array{Task, int}|null The task and run currently named by an edited guest request. */
+    private ?array $redirectedRecipient = null;
+
     public function __construct(
         public readonly Task $task,
-        public readonly bool $shared,
+        bool $shared,
         public readonly ?SemaphoreMessage $bid = null,
     ) {
         $this->run = $task->run;
+        $this->shared = $shared;
     }
 
-    public function grant(): void
+    /** @internal Apply the live mode bit of a request projected into guest RAM. */
+    public function setGuestShared(bool $shared): void
     {
-        $this->granted = true;
+        $this->shared = $shared;
     }
 
-    /** False once the run that queued it has ended. */
+    public function recipient(): Task
+    {
+        return $this->redirectedRecipient[0] ?? $this->task;
+    }
+
+    /** @internal Apply the guest task pointer while preserving the original request's lifetime. */
+    public function setGuestRecipient(Task $task): void
+    {
+        if ($this->recipient() !== $task) {
+            $this->redirectedRecipient = $task === $this->task ? null : [$task, $task->run];
+        }
+    }
+
+    public function grant(SignalSemaphore $semaphore): void
+    {
+        $this->grantedLock = [$semaphore, $semaphore->resetGeneration];
+    }
+
+    /** @internal Update the request's current queue, including after a guest relinks it. */
+    public function setQueue(?SignalSemaphore $semaphore): void
+    {
+        $this->queuedOn = $semaphore;
+    }
+
+    /** False once the submitting or receiving task run has ended. */
     public function isLive(): bool
     {
-        return $this->task->state !== TaskState::Removed && $this->task->run === $this->run;
+        if ($this->task->state === TaskState::Removed || $this->task->run !== $this->run) {
+            return false;
+        }
+        $recipient = $this->redirectedRecipient;
+
+        return $recipient === null || ($recipient[0]->state !== TaskState::Removed && $recipient[0]->run === $recipient[1]);
     }
 }

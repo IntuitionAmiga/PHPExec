@@ -18,6 +18,9 @@ class Message implements Node
     /** The port this message is queued on, if any. */
     public private(set) ?MsgPort $queuedOn = null;
 
+    /** @internal Identifies a new enqueue when the same message is reused. */
+    public private(set) int $queueRevision = 0;
+
     public function __construct(
         public readonly ?string $name = null,
         public readonly int $priority = 0,
@@ -27,11 +30,18 @@ class Message implements Node
     /** @internal Called by Ports when the message is put on $port. */
     public function queue(MsgPort $port, MessageState $state): void
     {
+        $this->rememberQueue($port, $state);
+    }
+
+    /** @internal Synchronise native state after guest code has written the node type. */
+    final public function rememberQueue(MsgPort $port, MessageState $state): void
+    {
         if ($this->queuedOn !== null) {
             throw new \LogicException('Message is already on a port');
         }
         $this->queuedOn = $port;
         $this->state = $state;
+        ++$this->queueRevision;
     }
 
     /** @internal Called when the message is taken off its port. */

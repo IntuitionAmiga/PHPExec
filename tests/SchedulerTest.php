@@ -431,6 +431,27 @@ final class SchedulerTest extends TestCase
         self::assertSame(['urgent', 'waiter got ' . (1 << 20)], $this->log);
     }
 
+    public function testEveryTaskExitCleanupRunsWhenALaterOneThrows(): void
+    {
+        $this->exec->addTask(new Task('task'), function (): void {
+            $this->exec->onTaskExit(function (): void {
+                $this->log[] = 'first registered';
+            });
+            $this->exec->onTaskExit(function (): void {
+                throw new \DomainException('cleanup failed');
+            });
+        });
+
+        try {
+            $this->exec->run();
+            self::fail('cleanup failure was swallowed');
+        } catch (\DomainException $error) {
+            self::assertSame('cleanup failed', $error->getMessage());
+        }
+
+        self::assertSame(['first registered'], $this->log);
+    }
+
     public function testRemovingASuspendedTaskUnwindsItInItsOwnContext(): void
     {
         $victim = $this->exec->addTask(new Task('victim', 1), function (): void {
@@ -672,6 +693,33 @@ final class SchedulerTest extends TestCase
         $this->exec->run();
 
         self::assertSame(['urgent', 'killer caught'], $this->log);
+    }
+
+    public function testGuestRemovalDiscardsTheFiberWhenGuestTeardownThrows(): void
+    {
+        $victim = $this->exec->addTask(new Task('victim', 1), function (): void {
+            try {
+                $this->exec->wait(1 << 20);
+            } finally {
+                $this->log[] = 'victim Fiber discarded';
+            }
+        });
+        $this->exec->addTask(new Task('remover'), function () use ($victim): void {
+            try {
+                $this->exec->removeGuestTask($victim, function () use ($victim): void {
+                    self::assertSame(TaskState::Removed, $victim->state);
+                    $this->log[] = 'guest teardown';
+
+                    throw new \DomainException('teardown failed');
+                });
+            } catch (\DomainException $error) {
+                $this->log[] = $error->getMessage();
+            }
+        });
+        $this->exec->run();
+
+        self::assertSame(['guest teardown', 'victim Fiber discarded', 'teardown failed'], $this->log);
+        self::assertNull($this->exec->findTask('victim'));
     }
 
     public function testATaskRunningASecondExecIsNotSwitchedOutFromInsideIt(): void

@@ -13,16 +13,21 @@ namespace PHPExec;
  */
 final class Task implements Node
 {
+    public const int DEFAULT_SIGNAL_ALLOCATION = 0xFFFF;
+
     public private(set) TaskState $state = TaskState::Invalid;
 
     /** Signals received and not yet taken (tc_SigRecvd). */
     public private(set) int $sigRecvd = 0;
 
-    /** Signals the task is waiting for (tc_SigWait). */
+    /** Signals requested by the last wait (tc_SigWait). */
     public private(set) int $sigWait = 0;
 
     /** Signals that raise a task exception (tc_SigExcept). */
     public private(set) int $sigExcept = 0;
+
+    /** The task's pending exception request (TF_EXCEPT). */
+    public private(set) bool $exceptionPending = false;
 
     /**
      * The task's exception handler (tc_ExceptCode). Called in the task with the signals that raised it;
@@ -32,8 +37,20 @@ final class Task implements Node
      */
     public ?\Closure $exceptCode = null;
 
-    /** Allocated signal bits (tc_SigAlloc). The low 16 are reserved for the system (SYS_SIGALLOC in exec/tasks.h). */
-    public private(set) int $sigAlloc = 0xFFFF;
+    /** @var (\Closure(bool): bool)|null */
+    private ?\Closure $guestException = null;
+
+    /** @var (\Closure(bool, bool): ((\Closure(): void)|null))|null */
+    private ?\Closure $guestSwitch = null;
+    private bool $guestExceptionDeferred = false;
+
+    /** Whether the current guest execution context defers PHP software interrupts. */
+    public private(set) bool $guestSoftwareInterruptsMasked = false;
+
+    /** Allocated signal bits (tc_SigAlloc). By default the system reserves the low 16 bits. */
+    public private(set) int $sigAlloc;
+
+    private readonly int $initialSignalAllocation;
 
     /** Counts the times the task has been added, so a request left by an earlier run can be told apart. */
     public private(set) int $run = 0;
@@ -51,8 +68,11 @@ final class Task implements Node
     public function __construct(
         public readonly ?string $name = null,
         public private(set) int $priority = 0,
+        int $initialSignalAllocation = self::DEFAULT_SIGNAL_ALLOCATION,
     ) {
         Priority::check($this->priority);
+        $this->initialSignalAllocation = $initialSignalAllocation & self::ALL_SIGNALS;
+        $this->sigAlloc = $this->initialSignalAllocation;
     }
 
     /** @internal Called by Exec when it moves the task between states. */
@@ -69,7 +89,16 @@ final class Task implements Node
         $this->sigRecvd = 0;
         $this->sigWait = 0;
         $this->sigExcept = 0;
-        $this->sigAlloc = 0xFFFF;
+        $this->exceptionPending = false;
+        $this->guestExceptionDeferred = false;
+        $this->guestSoftwareInterruptsMasked = false;
+        $this->sigAlloc = $this->initialSignalAllocation;
+    }
+
+    /** @internal Publish the guest's software interrupt mask to Exec. */
+    public function setGuestSoftwareInterruptMask(bool $masked): void
+    {
+        $this->guestSoftwareInterruptsMasked = $masked;
     }
 
     /** @internal True when the task was last added to an Exec other than $exec. */
@@ -78,7 +107,7 @@ final class Task implements Node
         return $this->exec !== null && $this->exec->get() !== $exec;
     }
 
-    /** @internal Called by Exec::setTaskPri(). */
+    /** @internal Updates the task priority for Exec and the guest ABI. */
     public function changePriority(int $priority): void
     {
         $this->priority = Priority::check($priority);
@@ -92,6 +121,7 @@ final class Task implements Node
     {
         $signals &= self::ALL_SIGNALS;
         $this->sigRecvd |= $signals;
+        $this->exceptionPending = $this->exceptionPending || ($signals & $this->sigExcept) !== 0;
 
         return $this->state === TaskState::Waiting && ($signals & ($this->sigWait | $this->sigExcept)) !== 0;
     }
@@ -104,6 +134,7 @@ final class Task implements Node
     {
         $old = $this->sigExcept;
         $this->sigExcept = ($old & ~$mask) | ($new & $mask & self::ALL_SIGNALS);
+        $this->exceptionPending = $this->exceptionPending || ($this->sigRecvd & $this->sigExcept) !== 0;
 
         return $old;
     }
@@ -112,13 +143,94 @@ final class Task implements Node
      * @internal Exec's task exception dispatch. If exception signals are pending and there is a handler,
      * take them out of both masks, call the handler, and re-enable the signals it returns.
      */
-    public function runException(): void
+    public function runException(bool $forceGuest = false, bool $guestLaunch = false): void
     {
+        if ($this->guestException !== null) {
+            if ($this->guestExceptionDeferred && !$forceGuest && !$guestLaunch) {
+                return;
+            }
+            $this->guestExceptionDeferred = false;
+            $this->exceptionPending = $this->exceptionPending || $forceGuest;
+            if ($this->exceptionPending && ($this->guestException)($guestLaunch)) {
+                return;
+            }
+        }
         // Loop: the handler may post and re-enable its own signals.
-        while ($this->exceptCode !== null && ($signals = $this->sigRecvd & $this->sigExcept) !== 0) {
-            $this->sigExcept &= ~$signals;
-            $this->sigRecvd &= ~$signals;
-            $this->sigExcept |= ($this->exceptCode)($signals) & self::ALL_SIGNALS;
+        $this->exceptionPending = false;
+        while ($this->exceptCode !== null && ($this->sigRecvd & $this->sigExcept) !== 0) {
+            $this->exceptionPending = false;
+            $this->enableExceptionSignals(($this->exceptCode)($this->takeExceptionSignals()));
+        }
+    }
+
+    /** @internal tc_Launch cleared the exception option for the current dispatch. */
+    public function deferGuestException(): void
+    {
+        $this->guestExceptionDeferred = true;
+    }
+
+    /** @internal Take the delivered signals out of both masks while the exception handler runs. */
+    public function takeExceptionSignals(): int
+    {
+        $signals = $this->sigRecvd & $this->sigExcept;
+        $this->sigExcept &= ~$signals;
+        $this->sigRecvd &= ~$signals;
+
+        return $signals;
+    }
+
+    /** @internal Restore bits returned by the exception handler without posting signals. */
+    public function enableExceptionSignals(int $signals): void
+    {
+        $this->sigExcept |= $signals & self::ALL_SIGNALS;
+    }
+
+    /**
+     * @internal
+     * @param (\Closure(bool): bool)|null $handler Receives whether the task is launching. Returns false if the guest has no handler.
+     * @return (\Closure(bool): bool)|null
+     */
+    public function bindGuestException(?\Closure $handler): ?\Closure
+    {
+        $previous = $this->guestException;
+        $this->guestException = $handler;
+
+        return $previous;
+    }
+
+    /**
+     * @internal
+     * @param (\Closure(bool, bool): ((\Closure(): void)|null))|null $hook Receives whether the task is launching and whether Switch has run.
+     * @return (\Closure(bool, bool): ((\Closure(): void)|null))|null
+     */
+    public function bindGuestSwitch(?\Closure $hook): ?\Closure
+    {
+        $previous = $this->guestSwitch;
+        $this->guestSwitch = $hook;
+
+        return $previous;
+    }
+
+    /**
+     * @internal Run the guest scheduler hook without entering another scheduling operation.
+     * @return (\Closure(): void)|null Optional guest launch, or rollback if the outgoing switch fails.
+     */
+    public function runGuestSwitch(bool $launch, bool $switchVectorEntered = false): ?\Closure
+    {
+        $hook = $this->guestSwitch;
+
+        return $hook === null ? null : Exec::atomic(static fn(): ?\Closure => $hook($launch, $switchVectorEntered));
+    }
+
+    /** @internal Run the task's launch hook and pending exceptions before entering its saved context. */
+    public function launchGuest(): void
+    {
+        $this->guestExceptionDeferred = false;
+        $launch = $this->runGuestSwitch(launch: true);
+        if ($launch === null) {
+            $this->runException(guestLaunch: true);
+        } else {
+            $launch();
         }
     }
 
@@ -173,14 +285,26 @@ final class Task implements Node
     {
         $old = $this->sigRecvd;
         $this->sigRecvd = ($old & ~$mask) | ($new & $mask & self::ALL_SIGNALS);
+        $this->exceptionPending = $this->exceptionPending || ($this->sigRecvd & $this->sigExcept) !== 0;
 
         return $old;
     }
 
-    /** @internal Start waiting for $mask. */
-    public function waitFor(int $mask): void
+    /** @internal Record the wait mask, even if a signal was already received. */
+    public function setWaitMask(int $mask): void
     {
         $this->sigWait = $mask;
-        $this->enter(TaskState::Waiting);
+    }
+
+    /** @internal Import the signal fields and exception request from the running guest's RAM. */
+    public function restoreGuestSignalState(int $allocated, int $waiting, int $received, int $exception, bool $exceptionPending): void
+    {
+        $this->sigAlloc = $allocated;
+        if ($waiting !== ($this->sigWait & self::ALL_SIGNALS)) {
+            $this->sigWait = $waiting;
+        }
+        $this->sigRecvd = $received;
+        $this->sigExcept = $exception;
+        $this->exceptionPending = $exceptionPending;
     }
 }
